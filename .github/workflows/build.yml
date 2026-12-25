@@ -1,0 +1,189 @@
+name: Build GCC toolchain for Android
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "avr, xtensa-esp-elf or riscv32-esp-elf"
+        type: string
+        required: true
+      ct_ng_ref:
+        description: "crosstool-NG tag; empty uses the default for the target"
+        type: string
+        required: false
+        default: ""
+
+jobs:
+  build:
+    # x86_64 runner: Google's Linux NDK only runs on x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      TARGET: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mcu4droid/build-scripts
+          path: build-scripts
+
+      - name: Load target settings
+        run: |
+          if [[ $TARGET == avr ]]; then
+            REPO=crosstool-ng/crosstool-ng REF=crosstool-ng-1.29.0 NAME=avr-gcc
+          else
+            REPO=espressif/crosstool-NG REF=esp-16.2.0_20261109 NAME=$TARGET
+          fi
+          INPUT="${{ inputs.ct_ng_ref }}"
+          {
+            echo "CT_NG_REPO=$REPO"
+            echo "CT_NG_REF=${INPUT:-$REF}"
+            echo "NAME=$NAME"
+          } >> "$GITHUB_ENV"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake bison flex gawk g++ gcc gperf \
+            help2man libncurses5-dev libtool-bin make patch \
+            python3 texinfo unzip wget xz-utils bzip2 git file \
+            libexpat1-dev zlib1g-dev
+
+      - name: Create NDK host tool wrappers
+        run: |
+          NDK="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          W="$HOME/ndk-wrap"
+          mkdir -p "$W"
+          wrap() { printf '#!/bin/sh\nexec %s "$@"\n' "$2" > "$W/aarch64-linux-android-$1"; chmod +x "$W/aarch64-linux-android-$1"; }
+          wrap gcc "$NDK/aarch64-linux-android24-clang"
+          wrap g++ "$NDK/aarch64-linux-android24-clang++ -static-libstdc++ -Wno-unused-command-line-argument"
+          wrap as "$NDK/aarch64-linux-android24-clang -c -x assembler"
+          wrap ld "$NDK/ld.lld"
+          wrap gcc-ar "$NDK/llvm-ar"
+          for t in ar nm ranlib strip objcopy objdump readelf; do wrap "$t" "$NDK/llvm-$t"; done
+
+          # Build-machine g++ is GNU: drop the Clang-only flag that leaks into it
+          cat > "$W/g++" << 'EOF'
+          #!/bin/bash
+          args=()
+          for a in "$@"; do
+            [[ $a == -Qunused-arguments ]] || args+=("$a")
+          done
+          exec /usr/bin/g++ "${args[@]}"
+          EOF
+          chmod +x "$W/g++"
+
+          # llvm-strip rejects the -v that crosstool-NG passes when finalizing
+          cat > "$W/aarch64-linux-android-strip" << EOF
+          #!/bin/bash
+          args=()
+          for a in "\$@"; do
+            [[ \$a == -v ]] || args+=("\$a")
+          done
+          exec "$NDK/llvm-strip" "\${args[@]}"
+          EOF
+          chmod +x "$W/aarch64-linux-android-strip"
+
+          echo "$W" >> "$GITHUB_PATH"
+
+      - name: Build crosstool-NG
+        run: |
+          git clone --depth 1 --branch "$CT_NG_REF" \
+            --recursive --shallow-submodules \
+            "https://github.com/$CT_NG_REPO.git" crosstool-NG
+          cd crosstool-NG
+
+          bash "$GITHUB_WORKSPACE/build-scripts/rust-android.sh"
+
+          ./bootstrap
+          ./configure --enable-local
+          make -j"$(nproc)"
+
+      - name: Configure Canadian cross
+        run: |
+          cd crosstool-NG
+          ./ct-ng "$TARGET"
+
+          # Apply android.config: drop the old lines, then add ours
+          CFG="$GITHUB_WORKSPACE/build-scripts/android.config"
+          for key in $(grep -oE 'CT_[A-Z0-9_]+' "$CFG") CT_PREFIX_DIR; do
+            sed -i -E "/^(# )?$key[= ]/d" .config
+          done
+          cat "$CFG" >> .config
+          echo "CT_PREFIX_DIR=\"$HOME/x-tools/$TARGET\"" >> .config
+
+          # Android needs PIE: add to the sample's GCC flags, don't replace them
+          if grep -q '^CT_CC_GCC_EXTRA_CONFIG_ARRAY=' .config; then
+            sed -i -E 's/^(CT_CC_GCC_EXTRA_CONFIG_ARRAY=".*)"$/\1 --enable-host-pie"/' .config
+          else
+            echo 'CT_CC_GCC_EXTRA_CONFIG_ARRAY="--enable-host-pie"' >> .config
+          fi
+          # No spinner spam in CI logs
+          sed -i '/CT_LOG_PROGRESS_BAR/d' .config
+          echo '# CT_LOG_PROGRESS_BAR is not set' >> .config
+          ./ct-ng olddefconfig
+          grep -E "CANADIAN|CT_HOST=|STATIC|PLUGIN|EXTRA_CONFIG" .config
+
+      - name: Build toolchain
+        run: |
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$HOME/ndk-wrap/aarch64-linux-android-gcc"
+          export CC_aarch64_linux_android="$HOME/ndk-wrap/aarch64-linux-android-gcc"
+          export AR_aarch64_linux_android="$HOME/ndk-wrap/aarch64-linux-android-ar"
+          cd crosstool-NG
+          ./ct-ng build || (tail -n 200 build.log && exit 1)
+
+      - name: Verify bionic binaries
+        run: |
+          cd "$HOME/x-tools/$TARGET"
+          file bin/* libexec/gcc/"$TARGET"/*/cc1*
+          file "bin/$TARGET-gcc" | grep /system/bin/linker64
+          for bin in bin/* libexec/gcc/"$TARGET"/*/cc1*; do
+            [ -f "$bin" ] && [ ! -L "$bin" ] || continue
+            if readelf -d "$bin" 2>/dev/null | grep -qE "libc\+\+_shared|libstdc\+\+\.so"; then
+              echo "Error: $bin links dynamically to C++ stdlib!"
+              exit 1
+            fi
+          done
+
+      - name: Package toolchain
+        run: |
+          if [[ $TARGET == avr ]]; then
+            VER=$(sed -n 's/^CT_GCC_VERSION="\(.*\)"$/\1/p' crosstool-NG/.config)
+          else
+            VER=${CT_NG_REF#esp-}
+          fi
+          VER=${VER//\//-}
+          test -n "$VER"
+          FILE="$NAME-$VER-aarch64-linux-android.tar.xz"
+
+          XZ_OPT="-T0" tar -C "$HOME/x-tools" --exclude=build.log.bz2 \
+            -cJf "$FILE" "$TARGET"
+
+          SIZE=$(stat -c%s "$FILE")
+          SHA256=$(sha256sum "$FILE" | awk '{print $1}')
+          {
+            echo "VER=$VER"
+            echo "FILE=$FILE"
+            echo "SIZE=$SIZE"
+            echo "SHA256=$SHA256"
+          } >> "$GITHUB_ENV"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES=$(printf "%s %s for Android (aarch64)\n\n- Archive: \`%s\`\n- Size: \`%s\`\n- Checksum: \`SHA-256:%s\`" "$NAME" "$VER" "$FILE" "$SIZE" "$SHA256")
+          if gh release view "v$VER" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "v$VER" "$FILE" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "v$VER" "$FILE" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$NAME $VER" \
+              --notes "$NOTES"
+          fi
+
+      - name: Upload log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: crosstool-NG/build.log
