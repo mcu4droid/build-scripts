@@ -168,15 +168,75 @@ jobs:
             echo "SHA256=$SHA256"
           } >> "$GITHUB_ENV"
 
+          # Non-overlapping parts for the package manager, plus index.json
+          if [[ $TARGET == xtensa-esp-elf ]]; then
+            T=$TARGET
+            CHIPS="esp32 esp32s2 esp32s3 esp8266"
+            LISTS=$(mktemp -d)
+
+            # Stop if a new chip folder appears, so it can't slip into core
+            for d in "$HOME/x-tools/$T/$T/lib"/*/; do
+              d=$(basename "$d")
+              [[ " $CHIPS ldscripts " == *" $d "* ]] || { echo "Unknown folder in lib/: $d"; exit 1; }
+            done
+
+            # Every file goes into exactly one list
+            (cd "$HOME/x-tools/$T" && find . \( ! -type d -o -empty \) ! -name build.log.bz2 -printf '%P\n') |
+              awk -v dir="$LISTS" -v T="$T" '
+                {
+                  g = "core"
+                  if (match($0, /(^|\/|xtensa_|xtensa-)(esp32s2|esp32s3|esp32|esp8266)(\/|\.so|-elf-|$)/)) {
+                    s = substr($0, RSTART, RLENGTH)
+                    match(s, /esp32s2|esp32s3|esp32|esp8266/)
+                    g = substr(s, RSTART, RLENGTH)
+                  }
+                  if ($0 ~ /^newlib-nano\//) g = "nano-" g
+                  print T "/" $0 > (dir "/" g)
+                }'
+
+            for part in core $CHIPS nano-core $(printf 'nano-%s ' $CHIPS); do
+              [[ -s $LISTS/$part ]] || { echo "No files for part: $part"; exit 1; }
+              file="$T-$part-$VER-aarch64-linux-android.tar.xz"
+              XZ_OPT="-T0" tar -C "$HOME/x-tools" --no-recursion --verbatim-files-from \
+                -T "$LISTS/$part" -cJf "$file"
+
+              case $part in
+                core)      req="" ;;
+                nano-core) req="core" ;;
+                nano-*)    req="nano-core ${part#nano-}" ;;
+                *)         req="core" ;;
+              esac
+              unpacked=$(cd "$HOME/x-tools" && tr '\n' '\0' < "$LISTS/$part" |
+                xargs -0 stat -c%s | awk '{s += $1} END {print s}')
+
+              printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$part" "$file" "$(stat -c%s "$file")" \
+                "$(sha256sum "$file" | awk '{print $1}')" "$unpacked" "$req" >> "$LISTS/index.tsv"
+            done
+
+            python3 - "$T" "$VER" "$LISTS/index.tsv" > index.json <<'PY'
+          import json, sys
+          name, version, path = sys.argv[1:]
+          parts = []
+          for line in open(path):
+              part, file, size, sha, unpacked, req = line.rstrip("\n").split("\t")
+              parts.append({"part": part, "file": file, "size": int(size), "sha256": sha,
+                            "installed_size": int(unpacked), "requires": req.split()})
+          json.dump({"name": name, "version": version, "host": "aarch64-linux-android",
+                     "parts": parts}, sys.stdout, indent=2)
+          PY
+          fi
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           NOTES=$(printf "%s %s for Android (aarch64)\n\n- Archive: \`%s\`\n- Size: \`%s\`\n- Checksum: \`SHA-256:%s\`" "$NAME" "$VER" "$FILE" "$SIZE" "$SHA256")
+          FILES=(*-aarch64-linux-android.tar.xz)
+          if [[ -f index.json ]]; then FILES+=(index.json); fi
           if gh release view "v$VER" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "v$VER" "$FILE" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "v$VER" "${FILES[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "v$VER" "$FILE" --repo "$GITHUB_REPOSITORY" \
+            gh release create "v$VER" "${FILES[@]}" --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --title "$NAME $VER" \
               --notes "$NOTES"
           fi
