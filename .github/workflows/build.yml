@@ -156,7 +156,13 @@ jobs:
           test -n "$VER"
           FILE="$NAME-$VER-aarch64-linux-android.tar.xz"
 
-          XZ_OPT="-T0" tar -C "$HOME/x-tools" --exclude=build.log.bz2 \
+          # Store identical libg.a files as symlinks to libc.a
+          chmod -R u+w "$HOME/x-tools/$TARGET"
+          find "$HOME/x-tools/$TARGET" -name libg.a -type f | while read -r g; do
+            if cmp -s "$g" "${g%libg.a}libc.a"; then ln -sf libc.a "$g"; fi
+          done
+
+          XZ_OPT="-T0" tar -C "$HOME/x-tools" --hard-dereference --exclude=build.log.bz2 \
             -cJf "$FILE" "$TARGET"
 
           SIZE=$(stat -c%s "$FILE")
@@ -169,15 +175,20 @@ jobs:
           } >> "$GITHUB_ENV"
 
           # Non-overlapping parts for the package manager, plus index.json
-          if [[ $TARGET == xtensa-esp-elf ]]; then
+          if [[ $TARGET == *-esp-elf ]]; then
             T=$TARGET
-            CHIPS="esp32 esp32s2 esp32s3 esp8266"
+            # Xtensa splits by chip, RISC-V by instruction set
+            if [[ $T == xtensa-esp-elf ]]; then
+              PARTS="esp32 esp32s2 esp32s3 esp8266"
+            else
+              PARTS="rv32i rv32imc rv32imac rv32imafc"
+            fi
             LISTS=$(mktemp -d)
 
             # Stop if a new chip folder appears, so it can't slip into core
             for d in "$HOME/x-tools/$T/$T/lib"/*/; do
               d=$(basename "$d")
-              [[ " $CHIPS ldscripts " == *" $d "* ]] || { echo "Unknown folder in lib/: $d"; exit 1; }
+              [[ " $PARTS ldscripts " == *" ${d%%_*} "* ]] || { echo "Unknown folder in lib/: $d"; exit 1; }
             done
 
             # Every file goes into exactly one list
@@ -185,19 +196,25 @@ jobs:
               awk -v dir="$LISTS" -v T="$T" '
                 {
                   g = "core"
-                  if (match($0, /(^|\/|xtensa_|xtensa-)(esp32s2|esp32s3|esp32|esp8266)(\/|\.so|-elf-|$)/)) {
+                  if (T == "xtensa-esp-elf") {
+                    if (match($0, /(^|\/|xtensa_|xtensa-)(esp32s2|esp32s3|esp32|esp8266)(\/|\.so|-elf-|$)/)) {
+                      s = substr($0, RSTART, RLENGTH)
+                      match(s, /esp32s2|esp32s3|esp32|esp8266/)
+                      g = substr(s, RSTART, RLENGTH)
+                    }
+                  } else if (match($0, /(^|\/)rv32(imafc|imac|imc|i)(_[a-z0-9_]+)?(\/|$)/)) {
                     s = substr($0, RSTART, RLENGTH)
-                    match(s, /esp32s2|esp32s3|esp32|esp8266/)
+                    match(s, /rv32[a-z]+/)
                     g = substr(s, RSTART, RLENGTH)
                   }
                   if ($0 ~ /^newlib-nano\//) g = "nano-" g
                   print T "/" $0 > (dir "/" g)
                 }'
 
-            for part in core $CHIPS nano-core $(printf 'nano-%s ' $CHIPS); do
+            for part in core $PARTS nano-core $(printf 'nano-%s ' $PARTS); do
               [[ -s $LISTS/$part ]] || { echo "No files for part: $part"; exit 1; }
               file="$T-$part-$VER-aarch64-linux-android.tar.xz"
-              XZ_OPT="-T0" tar -C "$HOME/x-tools" --no-recursion --verbatim-files-from \
+              XZ_OPT="-T0" tar -C "$HOME/x-tools" --hard-dereference --no-recursion --verbatim-files-from \
                 -T "$LISTS/$part" -cJf "$file"
 
               case $part in
