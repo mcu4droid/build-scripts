@@ -191,6 +191,21 @@ jobs:
           } >> "$GITHUB_ENV"
 
           # Non-overlapping parts for the package manager, plus index.json
+          # AVR is not split: its index.json has one "core" part, the full archive
+          if [[ $TARGET == avr ]]; then
+            unpacked=$(find "$HOME/x-tools/avr" ! -type d ! -name build.log.bz2 -printf '%s\n' |
+              awk '{s += $1} END {print s}')
+            python3 - "$VER" "$FILE" "$(stat -c%s "$FILE")" \
+              "$(sha256sum "$FILE" | awk '{print $1}')" "$unpacked" > index.json <<'PY'
+          import json, sys
+          version, file, size, sha, unpacked = sys.argv[1:]
+          json.dump({"name": "avr", "version": version, "host": "aarch64-linux-android",
+                     "parts": [{"part": "core", "file": file, "size": int(size), "sha256": sha,
+                                "installed_size": int(unpacked), "requires": []}]},
+                    sys.stdout, indent=2)
+          PY
+          fi
+
           if [[ $TARGET == *-esp-elf ]]; then
             T=$TARGET
             # Xtensa splits by chip, RISC-V by instruction set
