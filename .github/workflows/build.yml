@@ -158,6 +158,22 @@ jobs:
 
           # Store identical libg.a files as symlinks to libc.a
           chmod -R u+w "$HOME/x-tools/$TARGET"
+
+          # AVR: remove debug data from the target libraries
+          if [[ $TARGET == avr ]]; then
+            # The shipped tools are arm64, so use crosstool-NG's x86_64 avr-strip
+            STRIP=
+            while read -r s; do
+              if "$s" --version > /dev/null 2>&1; then STRIP=$s; break; fi
+            done < <(find "$GITHUB_WORKSPACE/crosstool-NG/.build" -name avr-strip)
+            test -n "$STRIP" || { echo "No runnable avr-strip found"; exit 1; }
+
+            du -sh "$HOME/x-tools/$TARGET"
+            find "$HOME/x-tools/$TARGET/lib/gcc" "$HOME/x-tools/$TARGET/avr/lib" \
+              -type f \( -name '*.a' -o -name '*.o' \) -exec "$STRIP" --strip-debug {} +
+            du -sh "$HOME/x-tools/$TARGET"
+          fi
+
           find "$HOME/x-tools/$TARGET" -name libg.a -type f | while read -r g; do
             if cmp -s "$g" "${g%libg.a}libc.a"; then ln -sf libc.a "$g"; fi
           done
