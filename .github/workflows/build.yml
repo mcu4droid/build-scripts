@@ -12,6 +12,11 @@ on:
         type: string
         required: false
         default: ""
+      rebuild:
+        description: "Rebuild even if this version is already released"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   build:
@@ -124,7 +129,32 @@ jobs:
           ./ct-ng olddefconfig
           grep -E "CANADIAN|CT_HOST=|STATIC|PLUGIN|EXTRA_CONFIG" .config
 
+      - name: Look for existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          if [[ $TARGET == avr ]]; then
+            VER=$(sed -n 's/^CT_GCC_VERSION="\(.*\)"$/\1/p' crosstool-NG/.config)
+          else
+            VER=${CT_NG_REF#esp-}
+          fi
+          VER=${VER//\//-}
+          ASSET="$NAME-$VER-aarch64-linux-android.tar.xz"
+          found=false
+          if [[ $REBUILD != true ]]; then
+            NAMES=$(gh release view "v$VER" --repo "$GITHUB_REPOSITORY" \
+              --json assets -q '.assets[].name' || true)
+            if grep -Fxq "$ASSET" <<< "$NAMES"; then
+              found=true
+              echo "$ASSET already released, skipping build"
+            fi
+          fi
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+
       - name: Build toolchain
+        if: steps.existing.outputs.found != 'true'
         run: |
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$HOME/ndk-wrap/aarch64-linux-android-gcc"
           export CC_aarch64_linux_android="$HOME/ndk-wrap/aarch64-linux-android-gcc"
@@ -133,6 +163,7 @@ jobs:
           ./ct-ng build || (tail -n 200 build.log && exit 1)
 
       - name: Verify bionic binaries
+        if: steps.existing.outputs.found != 'true'
         run: |
           cd "$HOME/x-tools/$TARGET"
           file bin/* libexec/gcc/"$TARGET"/*/cc1*
@@ -146,6 +177,7 @@ jobs:
           done
 
       - name: Package toolchain
+        if: steps.existing.outputs.found != 'true'
         run: |
           if [[ $TARGET == avr ]]; then
             VER=$(sed -n 's/^CT_GCC_VERSION="\(.*\)"$/\1/p' crosstool-NG/.config)
@@ -275,6 +307,7 @@ jobs:
           fi
 
       - name: Publish release
+        if: steps.existing.outputs.found != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
