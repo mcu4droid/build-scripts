@@ -372,6 +372,14 @@ jobs:
                       "size": str(a["size"]),
                   }],
               })
+          # One entry per name and version, preferring the v<version> release
+          unique = {}
+          for t in tools:
+              key = (t["name"], t["version"])
+              main = f"/download/v{t['version']}/" in t["systems"][0]["url"]
+              if main or key not in unique:
+                  unique[key] = t
+          tools = list(unique.values())
           for t in tools:
               base = t["systems"][0]["url"].rsplit("/", 1)[0]
               url = base + "/index.json"
