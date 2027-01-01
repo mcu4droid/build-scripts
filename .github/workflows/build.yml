@@ -295,3 +295,75 @@ jobs:
         with:
           name: build-log
           path: crosstool-NG/build.log
+
+  index:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    # Each run rebuilds the whole index, so a superseded run can be dropped
+    concurrency:
+      group: package-index
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Commit package index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate "repos/$GH_REPO/releases" --jq '.[].assets[]' > "$RUNNER_TEMP/assets.jsonl"
+          python3 - <<'PY'
+          import json, os, re
+
+          repo = os.environ["GH_REPO"]
+          tools = []
+          assets = [json.loads(l) for l in open(os.environ["RUNNER_TEMP"] + "/assets.jsonl")]
+          urls = {a["browser_download_url"] for a in assets}
+          for a in assets:
+              # Full archives only: split parts have a part name before the version
+              m = re.fullmatch(r"(avr-gcc|xtensa-esp-elf|riscv32-esp-elf)-(\d[\w.]*)"
+                               r"-aarch64-linux-android\.tar\.xz", a["name"])
+              if not m:
+                  continue
+              tools.append({
+                  "name": m[1],
+                  "version": m[2],
+                  "systems": [{
+                      "host": "aarch64-linux-android",
+                      "url": a["browser_download_url"],
+                      "archiveFileName": a["name"],
+                      "checksum": "SHA-256:" + a["digest"].split(":")[1],
+                      "size": str(a["size"]),
+                  }],
+              })
+          for t in tools:
+              base = t["systems"][0]["url"].rsplit("/", 1)[0]
+              url = base + "/index.json"
+              if url in urls:
+                  t["index_url"] = url
+          tools.sort(key=lambda t: (t["name"], t["version"]))
+          package = {
+              "name": "android",
+              "maintainer": repo.split("/")[0],
+              "websiteURL": "https://github.com/" + repo,
+              "email": "",
+              "help": {"online": "https://github.com/" + repo + "/issues"},
+              "platforms": [],
+              "compilers": tools,
+          }
+          with open("package_android_index.json", "w") as f:
+              json.dump({"packages": [package]}, f, indent=2)
+          PY
+          git add package_android_index.json
+          if git diff --cached --quiet; then
+            echo "Index unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update package index"
+          git pull --rebase
+          git push
