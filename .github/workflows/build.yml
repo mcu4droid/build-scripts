@@ -385,7 +385,9 @@ jobs:
               url = base + "/index.json"
               if url in urls:
                   t["index_url"] = url
-          tools.sort(key=lambda t: (t["name"], t["version"]))
+          # By name, newest version first
+          tools.sort(key=lambda t: [int(n) for n in re.findall(r"\d+", t["version"])], reverse=True)
+          tools.sort(key=lambda t: t["name"])
           package = {
               "name": "android",
               "maintainer": repo.split("/")[0],
